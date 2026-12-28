@@ -38,11 +38,16 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
     let particles = []
     let width = 0
     let height = 0
+    let hostW = 0
+    let hostH = 0
+    let pad = 0
     let dpr = 1
     let gap = 4
     let clock = 0
     let last = 0
     let ghostAlpha = 0.14
+    let ghostFill = 0.08
+    let lineSpecs = []
     let dead = false
 
     const pointer = { x: -9999, y: -9999, active: false }
@@ -65,13 +70,15 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
         const metrics = octx.measureText(text)
         const ascent = metrics.fontBoundingBoxAscent || fontSize * 0.8
         const descent = metrics.fontBoundingBoxDescent || fontSize * 0.2
-        const baseline = span.offsetTop + (lineHeight - (ascent + descent)) / 2 + ascent
+        const baseline = pad + span.offsetTop + (lineHeight - (ascent + descent)) / 2 + ascent
         const strokeWidth = parseFloat(cs.webkitTextStrokeWidth) || 0
         const hollow = strokeWidth > 0 && (cs.color === 'rgba(0, 0, 0, 0)' || cs.color === 'transparent')
         lines.push({
           text,
-          x: span.offsetLeft,
+          x: pad + span.offsetLeft,
           baseline,
+          font: octx.font,
+          tracking: cs.letterSpacing === 'normal' ? '0px' : cs.letterSpacing,
           fontSize,
           strokeWidth,
           hollow,
@@ -83,18 +90,82 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
       return lines
     }
 
-    const build = () => {
-      const w = host.offsetWidth
-      const h = host.offsetHeight
-      if (!w || !h) return false
+    // walk the glyph's own edge and keep points at least `spacing` apart, so an
+    // outlined line is one even ring of dots instead of a grid that catches the
+    // stroke in patches
+    const contourPoints = (data, offW, offH, bx0, by0, bx1, by1, spacing) => {
+      const at = (x, y) => (x < 0 || y < 0 || x >= offW || y >= offH ? 0 : data[(y * offW + x) * 4 + 3])
+      const solid = (x, y) => at(x, y) > 96
+      const r = Math.max(1, Math.round(spacing * 0.5))
+      const edge = []
+      for (let y = by0; y < by1; y++) {
+        for (let x = bx0; x < bx1; x++) {
+          if (!solid(x, y)) continue
+          if (!solid(x - r, y) || !solid(x + r, y) || !solid(x, y - r) || !solid(x, y + r)) edge.push(x, y)
+        }
+      }
+      const n = edge.length / 2
+      if (!n) return []
+      const cell = spacing
+      const cols = Math.ceil(offW / cell) + 2
+      const rows = Math.ceil(offH / cell) + 2
+      const grid = new Int32Array(cols * rows).fill(-1)
+      const out = []
+      const order = new Array(n)
+      for (let i = 0; i < n; i++) order[i] = i
+      for (let i = n - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1))
+        const tmp = order[i]
+        order[i] = order[j]
+        order[j] = tmp
+      }
+      const s2 = spacing * spacing
+      for (const idx of order) {
+        const x = edge[idx * 2]
+        const y = edge[idx * 2 + 1]
+        const gx = Math.floor(x / cell) + 1
+        const gy = Math.floor(y / cell) + 1
+        let ok = true
+        for (let yy = gy - 1; yy <= gy + 1 && ok; yy++) {
+          for (let xx = gx - 1; xx <= gx + 1; xx++) {
+            const k = grid[yy * cols + xx]
+            if (k < 0) continue
+            const dx = x - out[k * 2]
+            const dy = y - out[k * 2 + 1]
+            if (dx * dx + dy * dy < s2) {
+              ok = false
+              break
+            }
+          }
+        }
+        if (!ok) continue
+        grid[gy * cols + gx] = out.length / 2
+        out.push(x, y)
+      }
+      return out
+    }
 
-      width = w
-      height = h
+    const build = () => {
+      hostW = host.offsetWidth
+      hostH = host.offsetHeight
+      if (!hostW || !hostH) return false
+
+      // the display type overflows its line box, so the canvas has to be bigger
+      // than the headline box or the tops of the letters lose their dots
+      const firstSpan = Array.from(host.children).find((el) => el.tagName === 'SPAN')
+      const probeSize = firstSpan ? parseFloat(getComputedStyle(firstSpan).fontSize) || 16 : 16
+      pad = Math.ceil(probeSize * 0.45)
+
+      width = hostW + pad * 2
+      height = hostH + pad * 2
       dpr = Math.min(window.devicePixelRatio || 1, 2)
       canvas.width = Math.round(width * dpr)
       canvas.height = Math.round(height * dpr)
       canvas.style.width = `${width}px`
       canvas.style.height = `${height}px`
+      canvas.style.position = 'absolute'
+      canvas.style.left = `${-pad}px`
+      canvas.style.top = `${-pad}px`
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
       const off = document.createElement('canvas')
@@ -109,41 +180,47 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
 
       const lines = measureLines(octx)
       if (!lines.length) return false
+      lineSpecs = lines
 
       const smallest = Math.min(...lines.map((l) => l.fontSize))
       // phones: the outlined line smears into the solid one, so make it solid dots
       const narrow = smallest < 80
       if (narrow) for (const line of lines) line.hollow = false
-      gap = Math.max(2.3, Math.min(4.4, smallest * 0.022))
-      // small type needs more of the real letterform left showing to stay legible
-      ghostAlpha = narrow ? 0.3 : 0.14
-      const maxCount = width < 720 ? 3400 : 4800
+      // small type needs a coarser grid or the dots merge into a smear
+      gap = narrow
+        ? Math.max(2.9, Math.min(4.2, smallest * 0.055))
+        : Math.max(2.3, Math.min(4.4, smallest * 0.022))
+      // small type needs more of the letterform left showing to stay a word
+      ghostFill = narrow ? 0.1 : 0
+      // the DOM text is there for screen readers only; the canvas draws the
+      // faint fill itself so it can never drift out of register with the dots
+      ghostAlpha = 0.001
+      const maxCount = hostW < 720 ? 3400 : 4800
 
       let groups = []
 
       // grow the grid if the headline would cost too many dots
       for (let attempt = 0; attempt < 4; attempt++) {
         octx.clearRect(0, 0, width, height)
-        for (const line of lines) {
-          if (line.hollow) {
-            octx.lineWidth = Math.max(line.strokeWidth * 1.7, gap * 1.45)
-            octx.strokeText(line.text, line.x, line.baseline)
-          } else {
-            octx.fillText(line.text, line.x, line.baseline)
-          }
-        }
+        for (const line of lines) octx.fillText(line.text, line.x, line.baseline)
 
         const data = octx.getImageData(0, 0, off.width, off.height).data
         groups = []
         let total = 0
 
         for (const line of lines) {
-          const stepCss = line.hollow ? Math.max(1.9, gap * 0.6) : gap
-          const step = Math.max(2, Math.round(stepCss * dpr))
           const x0 = Math.max(0, Math.floor(line.x * dpr))
           const x1 = Math.min(off.width, Math.ceil((line.x + line.boxWidth) * dpr))
           const y0 = Math.max(0, Math.floor((line.baseline - line.ascent) * dpr))
           const y1 = Math.min(off.height, Math.ceil((line.baseline + line.descent) * dpr))
+          if (line.hollow) {
+            const spacing = Math.max(2.4, gap * dpr)
+            const points = contourPoints(data, off.width, off.height, x0, y0, x1, y1, spacing)
+            total += points.length / 2
+            groups.push({ points, step: spacing, hollow: true })
+            continue
+          }
+          const step = Math.max(2, Math.round(gap * dpr))
           const points = []
           for (let gy = y0; gy < y1; gy += step) {
             for (let gx = x0; gx < x1; gx += step) {
@@ -153,7 +230,26 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
               }
             }
           }
-          groups.push({ points, step, hollow: line.hollow })
+          // the grid starts on the glyph box, so it can stop a step short of the
+          // edge; the ring closes that gap and sharpens the letterform
+          const ring = contourPoints(data, off.width, off.height, x0, y0, x1, y1, Math.max(2, gap * dpr))
+          const near2 = (step * 0.55) ** 2
+          for (let i = 0; i < ring.length; i += 2) {
+            let near = false
+            for (let j = 0; j < points.length; j += 2) {
+              const dx = ring[i] - points[j]
+              const dy = ring[i + 1] - points[j + 1]
+              if (dx * dx + dy * dy < near2) {
+                near = true
+                break
+              }
+            }
+            if (!near) {
+              points.push(ring[i], ring[i + 1])
+              total++
+            }
+          }
+          groups.push({ points, step, hollow: false })
         }
 
         if (total <= maxCount) break
@@ -178,7 +274,8 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
           const py = (group.points[i + 1] + (Math.random() - 0.5) * group.step * 0.5) / dpr
           const angle = Math.random() * TAU
           const dist = reach * (0.65 + Math.random() * 1.1)
-          const size = group.hollow ? spacing * (0.3 + Math.random() * 0.1) : spacing * (0.2 + Math.random() * 0.08)
+          const scale = group.hollow ? 0.3 : narrow ? 0.34 : 0.26
+          const size = spacing * (scale + Math.random() * 0.08)
           next.push({
             hx: px,
             hy: py,
@@ -206,14 +303,26 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
     const draw = (dt) => {
       const f = Math.min(dt, 34) / 16.667
       clock += dt
-      const k = 0.0135 * f
-      const damp = Math.pow(0.905, f)
-      const maxSpeed = 21 * f
       const R = gap * 17
       const R2 = R * R
       const t = clock
+      // frame-rate independent approach to the rest position: no spring, so the
+      // field always comes to a dead stop instead of ringing
+      const ease = 1 - Math.pow(0.84, f)
 
       ctx.clearRect(0, 0, width, height)
+
+      if (ghostFill > 0) {
+        ctx.fillStyle = `rgba(${INK},${ghostFill})`
+        for (const line of lineSpecs) {
+          ctx.font = line.font
+          // the fill has to carry the same tracking the dots were sampled with,
+          // or it drifts wider than the dot field and shows at the right edge
+          if ('letterSpacing' in ctx) ctx.letterSpacing = line.tracking
+          ctx.fillText(line.text, line.x, line.baseline)
+        }
+        if ('letterSpacing' in ctx) ctx.letterSpacing = '0px'
+      }
 
       for (const list of inkBuckets) list.length = 0
       for (const list of hotBuckets) list.length = 0
@@ -222,13 +331,10 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
         if (t < p.delay) continue
         if (p.born === 0) p.born = t
         const age = t - p.born
-        p.alpha = age < 320 ? age / 320 : 1
+        p.alpha = age < 300 ? age / 300 : 1
 
-        // a slow travelling swell keeps the field breathing once it has landed
-        const swell = Math.sin(t * 0.0011 + p.hx * 0.013) * 0.85
-
-        p.vx += (p.hx + swell - p.x) * k
-        p.vy += (p.hy - p.y) * k
+        let tx = p.hx
+        let ty = p.hy
 
         if (pointer.active) {
           const dx = p.x - pointer.x
@@ -236,26 +342,17 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
           const d2 = dx * dx + dy * dy
           if (d2 < R2 && d2 > 0.01) {
             const d = Math.sqrt(d2)
-            const push = (1 - d / R) ** 2 * 2.9 * f
-            p.vx += (dx / d) * push
-            p.vy += (dy / d) * push
+            const push = (1 - d / R) ** 2 * 34
+            tx += (dx / d) * push
+            ty += (dy / d) * push
           }
         }
 
-        p.vx *= damp
-        p.vy *= damp
-
-        const speed = Math.hypot(p.vx, p.vy)
-        if (speed > maxSpeed) {
-          p.vx = (p.vx / speed) * maxSpeed
-          p.vy = (p.vy / speed) * maxSpeed
-        }
-
-        p.x += p.vx
-        p.y += p.vy
+        p.x += (tx - p.x) * ease
+        p.y += (ty - p.y) * ease
 
         let a = p.alpha
-        if (p.hot) a *= 0.62 + 0.38 * Math.sin(t * 0.0026 + p.tw)
+        if (p.hot) a *= 0.82 + 0.18 * Math.sin(t * 0.0026 + p.tw)
         if (a <= 0.04) continue
 
         const bucket = Math.min(ALPHA_STEPS - 1, Math.max(0, Math.round(a * (ALPHA_STEPS - 1))))
@@ -318,8 +415,8 @@ export function ParticleText({ targetRef, reduced, onReady, className = '' }) {
     const onPointerMove = (e) => {
       const rect = host.getBoundingClientRect()
       if (!rect.width || !rect.height) return
-      pointer.x = ((e.clientX - rect.left) / rect.width) * width
-      pointer.y = ((e.clientY - rect.top) / rect.height) * height
+      pointer.x = ((e.clientX - rect.left) / rect.width) * hostW + pad
+      pointer.y = ((e.clientY - rect.top) / rect.height) * hostH + pad
       pointer.active = true
     }
     const onPointerLeave = () => {
