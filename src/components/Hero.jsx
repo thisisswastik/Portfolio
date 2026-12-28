@@ -1,8 +1,9 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { motion, useMotionValue, useSpring, useTransform, useReducedMotion } from 'framer-motion'
 import { ArrowDownRight, ArrowUpRight } from 'lucide-react'
 import { Button } from './ui/button'
 import { CursorSwarm } from './CursorSwarm'
+import { ParticleText } from './ParticleText'
 import { RobotSwarm } from './RobotSwarm'
 import { Marquee } from './Marquee'
 import { usePointer } from '../hooks/usePointer'
@@ -12,6 +13,8 @@ export function Hero() {
   const sectionRef = useRef(null)
   const { pos, posRef } = usePointer(sectionRef)
   const lastMove = useRef(0)
+  const headlineRef = useRef(null)
+  const [ghost, setGhost] = useState(0)
   const reduced = useReducedMotion()
 
   useEffect(() => {
@@ -58,9 +61,14 @@ export function Hero() {
               AI/ML engineer, IIIT Sri City, class of 2027
             </motion.p>
 
+            <div className="relative">
             <motion.h1
-              style={reduced ? undefined : { rotateX, rotateY, x: shiftX, y: shiftY, transformPerspective: 900 }}
-              className="font-display text-[clamp(3.4rem,12.6vw,10.6rem)] uppercase leading-[0.86] tracking-[-0.01em]"
+              ref={headlineRef}
+              style={{
+                ...(reduced ? {} : { rotateX, rotateY, x: shiftX, y: shiftY, transformPerspective: 900 }),
+                opacity: ghost || 1,
+              }}
+              className="relative font-display text-[clamp(3.4rem,12.6vw,10.6rem)] uppercase leading-[1.04] tracking-[-0.01em] transition-opacity duration-700 sm:leading-[0.86]"
             >
               <motion.span
                 className="block"
@@ -79,6 +87,21 @@ export function Hero() {
                 {profile.last}
               </motion.span>
             </motion.h1>
+            {!reduced && (
+              <motion.div
+                aria-hidden="true"
+                style={{ rotateX, rotateY, x: shiftX, y: shiftY, transformPerspective: 900 }}
+                className="pointer-events-none absolute inset-0"
+              >
+                <ParticleText
+                  targetRef={headlineRef}
+                  reduced={reduced}
+                  onReady={setGhost}
+                  className="block h-full w-full"
+                />
+              </motion.div>
+            )}
+            </div>
 
             <div className="mt-9 max-w-[58ch] space-y-4 text-[15px] leading-relaxed text-white/70 sm:text-[16.5px]">
               <p>{profile.lede[0]}</p>
